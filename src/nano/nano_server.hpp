@@ -3,6 +3,7 @@
 
 #include "nano_tokenizer.hpp"
 #include "nano_sampler.hpp"
+#include "nano_suffix.hpp"
 #include "vendor/httplib.h"
 #include "vendor/json.hpp"
 
@@ -17,8 +18,9 @@ namespace strata::nano {
 
 using json = nlohmann::json;
 
-// Format messages + tools + reasoning_effort into the exact Mistral v15 prompt string
-inline std::string format_mistral5_chat(const json& body) {
+// Format messages + tools + reasoning_effort into the exact Mistral v15 prompt string,
+// and optionally extract decoded image byte buffers (for image_url / image blocks).
+inline std::string format_mistral5_chat(const json& body, std::vector<std::vector<uint8_t>>* out_images = nullptr) {
     std::string out = "<s>";
     const auto& messages = body.at("messages");
     size_t start_idx = 0;
@@ -51,6 +53,28 @@ inline std::string format_mistral5_chat(const json& body) {
     if (effort == "off" || effort == "none") effort = "low";
     out += "[MODEL_SETTINGS]{\"reasoning_effort\": \"" + effort + "\"}[/MODEL_SETTINGS]";
 
+    auto extract_image_url = [&](const json& blk) {
+        if (!out_images) return;
+        std::string url;
+        if (blk.contains("image_url")) {
+            const auto& iu = blk["image_url"];
+            if (iu.is_string()) url = iu.get<std::string>();
+            else if (iu.is_object()) url = iu.value("url", "");
+        } else if (blk.contains("source") && blk["source"].is_object()) {
+            std::string b64 = blk["source"].value("data", "");
+            if (!b64.empty()) {
+                out_images->push_back(NanoVision::decode_base64(b64));
+                return;
+            }
+        }
+        size_t comma = url.find("base64,");
+        if (comma != std::string::npos) {
+            out_images->push_back(NanoVision::decode_base64(url.substr(comma + 7)));
+        } else {
+            out_images->emplace_back(); // empty placeholder to preserve index alignment
+        }
+    };
+
     for (size_t i = start_idx; i < messages.size(); ++i) {
         const auto& m = messages[i];
         std::string role = m.value("role", "");
@@ -63,7 +87,10 @@ inline std::string format_mistral5_chat(const json& body) {
                     for (const auto& blk : c) {
                         std::string bt = blk.value("type", "");
                         if (bt == "text") out += blk.value("text", "");
-                        else if (bt == "image" || bt == "image_url") out += "[IMG]";
+                        else if (bt == "image" || bt == "image_url") {
+                            out += "[IMG]";
+                            extract_image_url(blk);
+                        }
                     }
                 }
             }
@@ -119,21 +146,90 @@ inline std::string format_mistral5_chat(const json& body) {
     return out;
 }
 
-// Parse Mistral v15 tool calls from raw post-[TOOL_CALLS] buffer:
-// "<name>[CALL_ID]<id>[ARGS]<json>" (possibly repeated with [TOOL_CALLS])
+// Quoted-markup-safe Mistral v15 tool-call collector driven directly by special token IDs.
+// Literal "[TOOL_CALLS]", "[CALL_ID]", or "[ARGS]" text inside JSON string arguments never splits a call.
+struct ToolCallCollector {
+    struct Call {
+        std::string name;
+        std::string call_id;
+        std::string args;
+    };
+    enum class Field { NAME, CALL_ID, ARGS };
+    std::vector<Call> calls;
+    Field field = Field::NAME;
+    bool active = false;
+
+    void on_tcalls() {
+        active = true;
+        calls.emplace_back();
+        field = Field::NAME;
+    }
+    void on_call_id() {
+        if (!active) on_tcalls();
+        field = Field::CALL_ID;
+    }
+    void on_args() {
+        if (!active) on_tcalls();
+        field = Field::ARGS;
+    }
+    void on_text(const std::string& s) {
+        if (!active) return;
+        if (calls.empty()) calls.emplace_back();
+        auto& c = calls.back();
+        if (field == Field::NAME)         c.name    += s;
+        else if (field == Field::CALL_ID) c.call_id += s;
+        else                              c.args    += s;
+    }
+    bool has_calls() const { return active && !calls.empty(); }
+    json to_json() const {
+        json arr = json::array();
+        int idx = 0;
+        for (const auto& c : calls) {
+            if (c.name.empty() && c.args.empty()) continue;
+            std::string cid  = c.call_id.empty() ? ("call_" + std::to_string(idx)) : c.call_id;
+            std::string args = c.args.empty() ? "{}" : c.args;
+            arr.push_back({
+                {"index", idx++},
+                {"id", cid},
+                {"type", "function"},
+                {"function", {{"name", c.name}, {"arguments", args}}}
+            });
+        }
+        return arr;
+    }
+};
+
+// Fallback string-based Mistral v15 tool-call parser (JSON-string-quote-aware so "[TOOL_CALLS]" /
+// "[CALL_ID]" / "[ARGS]" inside quoted JSON arguments do not split a tool call).
 inline json parse_mistral5_tool_calls(const std::string& raw) {
+    auto find_outside_quotes = [](const std::string& s, const char* needle, size_t from) -> size_t {
+        const size_t nlen = std::strlen(needle);
+        bool in_str = false, esc = false;
+        for (size_t i = from; i + nlen <= s.size(); ++i) {
+            char ch = s[i];
+            if (in_str) {
+                if (esc) esc = false;
+                else if (ch == '\\') esc = true;
+                else if (ch == '"') in_str = false;
+                continue;
+            }
+            if (ch == '"') { in_str = true; continue; }
+            if (s.compare(i, nlen, needle) == 0) return i;
+        }
+        return std::string::npos;
+    };
     json arr = json::array();
     size_t pos = 0;
     int idx = 0;
     while (pos < raw.size()) {
-        size_t next = raw.find("[TOOL_CALLS]", pos);
+        size_t next = find_outside_quotes(raw, "[TOOL_CALLS]", pos);
         std::string part = (next == std::string::npos) ? raw.substr(pos) : raw.substr(pos, next - pos);
         pos = (next == std::string::npos) ? raw.size() : next + 12;
         if (part.empty()) continue;
 
         std::string name, call_id, args = "{}";
-        size_t p_cid  = part.find("[CALL_ID]");
-        size_t p_args = part.find("[ARGS]");
+        size_t p_cid  = find_outside_quotes(part, "[CALL_ID]", 0);
+        size_t p_args = find_outside_quotes(part, "[ARGS]", 0);
         if (p_cid != std::string::npos && (p_args == std::string::npos || p_cid < p_args)) {
             name = part.substr(0, p_cid);
             if (p_args != std::string::npos) {
@@ -166,6 +262,8 @@ int run_http_server(EngineT& eng, const NanoTokenizer& tok,
     httplib::Server svr;
     std::mutex eng_mtx;
     std::vector<float> h_logits((size_t)eng.hp.n_vocab);
+    std::vector<float> h_verify_logits((size_t)EngineT::MAX_VERIFY * eng.hp.n_vocab);
+    SuffixDrafter drafter(4, 32, (size_t)eng.max_ctx);
 
     svr.Get("/health", [](const httplib::Request&, httplib::Response& res) {
         res.set_content("{\"status\":\"ok\"}", "application/json");
@@ -215,7 +313,10 @@ int run_http_server(EngineT& eng, const NanoTokenizer& tok,
     });
 
     // Helper: text-prefix-aware prefill (reuses snap_turn for multi-turn chats or snap_sys for system+tools!)
-    auto prefill_with_cache = [&](const std::string& prompt_str, bool inject_empty_think,
+    // Also encodes any attached images via Pixtral vision encoder and injects their embeddings at [IMG] slots.
+    auto prefill_with_cache = [&](const std::string& prompt_str,
+                                  const std::vector<std::vector<uint8_t>>& raw_images,
+                                  bool inject_empty_think,
                                   std::vector<int32_t>& out_prompt_ids, int& cached_n, double& pp_ms) -> bool {
         auto t0 = std::chrono::steady_clock::now();
 
@@ -223,42 +324,109 @@ int run_http_server(EngineT& eng, const NanoTokenizer& tok,
             return !pref.empty() && s.size() > pref.size() && s.compare(0, pref.size(), pref) == 0;
         };
 
+        const bool has_images = !raw_images.empty() && eng.vision.loaded;
+        std::vector<EncodedImage> enc_imgs;
+        if (has_images) {
+            enc_imgs.resize(raw_images.size());
+            for (size_t k = 0; k < raw_images.size(); ++k) {
+                if (!raw_images[k].empty()) {
+                    eng.vision.encode_image_bytes(eng, raw_images[k].data(), raw_images[k].size(), enc_imgs[k]);
+                }
+            }
+        }
+
         std::vector<int32_t> suffix;
-        if (starts_with(prompt_str, eng.snap_turn.text)) {
+        if (!has_images && starts_with(prompt_str, eng.snap_turn.text)) {
             eng.restore_snapshot(eng.snap_turn);
             out_prompt_ids = eng.snap_turn.tokens;
             cached_n = (int)out_prompt_ids.size();
             suffix = tok.encode(prompt_str.substr(eng.snap_turn.text.size()), false, true);
-        } else if (starts_with(prompt_str, eng.snap_sys.text)) {
-            eng.restore_snapshot(eng.snap_sys);
-            out_prompt_ids = eng.snap_sys.tokens;
-            cached_n = (int)out_prompt_ids.size();
-            suffix = tok.encode(prompt_str.substr(eng.snap_sys.text.size()), false, true);
         } else {
-            eng.reset_state();
-            eng.snap_turn.text.clear();
-            eng.snap_turn.tokens.clear();
-            cached_n = 0;
+            // Check snap_sys AND any mid-prompt checkpoints (mid_snaps) to pick the longest matching prefix!
+            bool matched_sys = starts_with(prompt_str, eng.snap_sys.text);
+            std::vector<int32_t> full_toks;
+            if (!has_images && !eng.mid_snaps.empty()) {
+                if (matched_sys) {
+                    full_toks = eng.snap_sys.tokens;
+                    auto tail = tok.encode(prompt_str.substr(eng.snap_sys.text.size()), false, true);
+                    full_toks.insert(full_toks.end(), tail.begin(), tail.end());
+                } else {
+                    full_toks = tok.encode(prompt_str, false, true);
+                }
+            }
 
-            // If prompt has a substantial system+tools header ending at [/MODEL_SETTINGS], checkpoint it as snap_sys!
-            const std::string ms_end = "[/MODEL_SETTINGS]";
-            size_t p_hdr = prompt_str.find(ms_end);
-            if (p_hdr != std::string::npos && p_hdr + ms_end.size() >= 128 && p_hdr + ms_end.size() < prompt_str.size()) {
-                std::string hdr_str = prompt_str.substr(0, p_hdr + ms_end.size());
-                std::vector<int32_t> hdr_ids = tok.encode(hdr_str, false, true);
-                if ((int)hdr_ids.size() < eng.max_ctx - 64) {
-                    eng.prefill_no_logits(hdr_ids);
-                    eng.save_snapshot(eng.snap_sys, hdr_str, hdr_ids);
-                    out_prompt_ids = std::move(hdr_ids);
-                    suffix = tok.encode(prompt_str.substr(hdr_str.size()), false, true);
+            const typename EngineT::SsmSnapshot* best_mid = nullptr;
+            if (!full_toks.empty()) {
+                size_t min_len = matched_sys ? eng.snap_sys.tokens.size() : 0;
+                for (const auto& ms : eng.mid_snaps) {
+                    if (ms.tokens.size() > min_len && ms.tokens.size() < full_toks.size() &&
+                        std::memcmp(ms.tokens.data(), full_toks.data(), ms.tokens.size() * sizeof(int32_t)) == 0) {
+                        min_len = ms.tokens.size();
+                        best_mid = &ms;
+                    }
+                }
+            }
+
+            if (best_mid) {
+                eng.restore_snapshot(*best_mid);
+                out_prompt_ids = best_mid->tokens;
+                cached_n = (int)out_prompt_ids.size();
+                suffix.assign(full_toks.begin() + best_mid->tokens.size(), full_toks.end());
+            } else if (matched_sys) {
+                eng.restore_snapshot(eng.snap_sys);
+                out_prompt_ids = eng.snap_sys.tokens;
+                cached_n = (int)out_prompt_ids.size();
+                if (!full_toks.empty()) {
+                    suffix.assign(full_toks.begin() + eng.snap_sys.tokens.size(), full_toks.end());
+                } else {
+                    suffix = tok.encode(prompt_str.substr(eng.snap_sys.text.size()), false, true);
+                }
+            } else {
+                eng.reset_state();
+                eng.snap_turn.text.clear();
+                eng.snap_turn.tokens.clear();
+                cached_n = 0;
+
+                const std::string ms_end = "[/MODEL_SETTINGS]";
+                size_t p_hdr = prompt_str.find(ms_end);
+                if (p_hdr != std::string::npos && p_hdr + ms_end.size() >= 128 && p_hdr + ms_end.size() < prompt_str.size()) {
+                    std::string hdr_str = prompt_str.substr(0, p_hdr + ms_end.size());
+                    std::vector<int32_t> hdr_ids = tok.encode(hdr_str, false, true);
+                    if ((int)hdr_ids.size() < eng.max_ctx - 64) {
+                        eng.prefill_no_logits(hdr_ids);
+                        eng.save_snapshot(eng.snap_sys, hdr_str, hdr_ids);
+                        out_prompt_ids = std::move(hdr_ids);
+                        suffix = tok.encode(prompt_str.substr(hdr_str.size()), false, true);
+                    } else {
+                        out_prompt_ids.clear();
+                        suffix = tok.encode(prompt_str, false, true);
+                    }
                 } else {
                     out_prompt_ids.clear();
                     suffix = tok.encode(prompt_str, false, true);
                 }
-            } else {
-                out_prompt_ids.clear();
-                suffix = tok.encode(prompt_str, false, true);
             }
+        }
+
+        // Expand each TOK_IMG in suffix into its Pixtral image embedding span + TOK_IMG_END
+        std::vector<typename EngineT::EmbdSpan> embd_spans;
+        if (has_images) {
+            std::vector<int32_t> expanded;
+            expanded.reserve(suffix.size() + enc_imgs.size() * 512);
+            size_t img_i = 0;
+            for (int32_t id : suffix) {
+                if (id == NanoTokenizer::TOK_IMG && img_i < enc_imgs.size() && enc_imgs[img_i].n_tokens > 0) {
+                    int start_pos = (int)expanded.size();
+                    int nt = enc_imgs[img_i].n_tokens;
+                    embd_spans.push_back({start_pos, nt, enc_imgs[img_i].embd.data()});
+                    for (int k = 0; k < nt; ++k) expanded.push_back(NanoTokenizer::TOK_IMG);
+                    expanded.push_back(NanoTokenizer::TOK_IMG_END);
+                    img_i++;
+                } else {
+                    expanded.push_back(id);
+                }
+            }
+            suffix = std::move(expanded);
         }
 
         if (inject_empty_think) {
@@ -268,11 +436,207 @@ int run_http_server(EngineT& eng, const NanoTokenizer& tok,
         if ((int)(out_prompt_ids.size() + suffix.size()) >= eng.max_ctx - 16) {
             return false;
         }
-        eng.prefill_logits(suffix);
-        out_prompt_ids.insert(out_prompt_ids.end(), suffix.begin(), suffix.end());
+
+        // Prefill with optional mid-prompt checkpoints every eng.prompt_cache_every tokens
+        const int ckpt_every = (!has_images && embd_spans.empty()) ? eng.prompt_cache_every : 0;
+        if (ckpt_every > 0 && (int)suffix.size() > ckpt_every) {
+            int s_off = 0;
+            const int s_n = (int)suffix.size();
+            while (s_off < s_n) {
+                int cur_total = (int)out_prompt_ids.size();
+                int next_ckpt = ((cur_total / ckpt_every) + 1) * ckpt_every;
+                int to_ckpt = next_ckpt - cur_total;
+                int rem = s_n - s_off;
+                if (to_ckpt > 0 && to_ckpt < rem) {
+                    std::vector<int32_t> seg(suffix.begin() + s_off, suffix.begin() + s_off + to_ckpt);
+                    eng.prefill_no_logits(seg);
+                    out_prompt_ids.insert(out_prompt_ids.end(), seg.begin(), seg.end());
+                    eng.save_mid_snapshot(out_prompt_ids);
+                    s_off += to_ckpt;
+                } else {
+                    std::vector<int32_t> tail(suffix.begin() + s_off, suffix.end());
+                    eng.prefill_logits(tail, nullptr);
+                    out_prompt_ids.insert(out_prompt_ids.end(), tail.begin(), tail.end());
+                    s_off = s_n;
+                }
+            }
+        } else {
+            eng.prefill_logits(suffix, embd_spans.empty() ? nullptr : &embd_spans);
+            out_prompt_ids.insert(out_prompt_ids.end(), suffix.begin(), suffix.end());
+        }
         auto t1 = std::chrono::steady_clock::now();
         pp_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         return true;
+    };
+
+    struct DecodeResult {
+        std::vector<int32_t> full_seq;
+        std::string reasoning, content, raw_gen;
+        ToolCallCollector tools;
+        bool hit_eos = false;
+        int gen_toks = 0;
+        int spec_rounds = 0, spec_drafted = 0, spec_accepted = 0;
+        double tg_ms = 0.0;
+        std::string finish_reason = "length";
+    };
+
+    // Unified lossless decode loop with suffix speculative decoding + quoted-markup-safe tool-call collection.
+    auto run_decode = [&](const std::vector<int32_t>& prompt_ids,
+                          int max_tokens, const SampleParams& sp,
+                          const std::vector<std::string>& stop_seqs,
+                          std::function<void(bool is_think, const std::string& piece)> on_stream_text,
+                          std::function<void()> on_stream_boundary) -> DecodeResult {
+        DecodeResult dr;
+        dr.full_seq = prompt_ids;
+        NanoSampler sampler(sp.seed);
+        const int n_vocab = eng.hp.n_vocab;
+        bool in_think = false;
+        int think_toks = 0;
+
+        drafter.sync(prompt_ids.data(), prompt_ids.size());
+
+        auto emit_token = [&](int32_t tok_id, bool feed_eos_immediately) -> bool {
+            dr.full_seq.push_back(tok_id);
+            drafter.append(tok_id);
+            dr.gen_toks++;
+
+            if (tok_id == NanoTokenizer::TOK_EOS) {
+                if (feed_eos_immediately && eng.cur_pos < eng.max_ctx - 1) {
+                    eng.forward_logits(&tok_id, 1);
+                }
+                dr.raw_gen += "</s>";
+                dr.hit_eos = true;
+                dr.finish_reason = dr.tools.has_calls() ? "tool_calls" : "stop";
+                return true;
+            }
+            if (tok_id == NanoTokenizer::TOK_THINK) {
+                in_think = true;
+                dr.raw_gen += "[THINK]";
+                if (on_stream_boundary) on_stream_boundary();
+            } else if (tok_id == NanoTokenizer::TOK_THINK_END) {
+                in_think = false;
+                dr.raw_gen += "[/THINK]";
+                if (on_stream_boundary) on_stream_boundary();
+            } else if (tok_id == NanoTokenizer::TOK_TCALLS) {
+                dr.tools.on_tcalls();
+                dr.raw_gen += "[TOOL_CALLS]";
+            } else if (dr.tools.active) {
+                if (tok_id == NanoTokenizer::TOK_CALL_ID) {
+                    dr.tools.on_call_id();
+                    dr.raw_gen += "[CALL_ID]";
+                } else if (tok_id == NanoTokenizer::TOK_ARGS) {
+                    dr.tools.on_args();
+                    dr.raw_gen += "[ARGS]";
+                } else {
+                    std::string s = tok.decode_token(tok_id);
+                    dr.tools.on_text(s);
+                    dr.raw_gen += s;
+                }
+            } else if (in_think) {
+                think_toks++;
+                std::string s = tok.decode_token(tok_id);
+                dr.reasoning += s;
+                dr.raw_gen += s;
+                if (on_stream_text) on_stream_text(true, s);
+            } else {
+                std::string s = tok.decode_token(tok_id);
+                dr.content += s;
+                dr.raw_gen += s;
+                if (on_stream_text) on_stream_text(false, s);
+                for (const auto& st : stop_seqs) {
+                    if (!st.empty() && dr.content.size() >= st.size() &&
+                        dr.content.compare(dr.content.size() - st.size(), st.size(), st) == 0) {
+                        dr.content.resize(dr.content.size() - st.size());
+                        dr.finish_reason = "stop";
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+
+        auto tg0 = std::chrono::steady_clock::now();
+        if (max_tokens > 0 && eng.cur_pos < eng.max_ctx - 1) {
+            eng.copy_logits_to_host(h_logits.data());
+            int32_t pending_tok = sampler.sample(h_logits.data(), n_vocab, sp);
+
+            int32_t draft_buf[EngineT::MAX_VERIFY];
+            int32_t verify_toks[EngineT::MAX_VERIFY];
+
+            while (dr.gen_toks < max_tokens && eng.cur_pos < eng.max_ctx - 1) {
+                if (in_think && sp.thinking_budget_tokens > 0 && think_toks >= sp.thinking_budget_tokens &&
+                    pending_tok != NanoTokenizer::TOK_THINK_END) {
+                    pending_tok = NanoTokenizer::TOK_THINK_END;
+                }
+
+                bool stop = emit_token(pending_tok, /*feed_eos_immediately=*/true);
+                if (stop || dr.gen_toks >= max_tokens || eng.cur_pos >= eng.max_ctx - 1) break;
+
+                // Propose suffix draft tokens if speculative decoding is enabled
+                int max_k = std::min({eng.spec_max, EngineT::MAX_VERIFY - 1,
+                                      max_tokens - dr.gen_toks - 1,
+                                      eng.max_ctx - 2 - eng.cur_pos});
+                if (in_think && sp.thinking_budget_tokens > 0) {
+                    max_k = std::min(max_k, std::max(0, sp.thinking_budget_tokens - think_toks - 1));
+                }
+                int k = (max_k > 0) ? drafter.propose(max_k, draft_buf) : 0;
+
+                if (k <= 0) {
+                    eng.forward_logits(&pending_tok, 1);
+                    eng.copy_logits_to_host(h_logits.data());
+                    pending_tok = sampler.sample(h_logits.data(), n_vocab, sp);
+                } else {
+                    verify_toks[0] = pending_tok;
+                    std::memcpy(verify_toks + 1, draft_buf, (size_t)k * sizeof(int32_t));
+                    const int saved_pos = eng.cur_pos;
+                    eng.save_ssm_gpu();
+                    eng.forward_verify(verify_toks, k + 1, h_verify_logits.data());
+                    dr.spec_rounds++;
+                    dr.spec_drafted += k;
+
+                    int accepted = 0;
+                    int32_t next_tok = -1;
+                    bool stopped_mid = false;
+                    for (int i = 0; i < k; ++i) {
+                        int32_t cand_tok = -1;
+                        const float* row_logits = h_verify_logits.data() + (size_t)i * n_vocab;
+                        bool ok = sampler.verify_draft(row_logits, n_vocab, draft_buf[i], sp, cand_tok);
+                        if (ok) {
+                            accepted++;
+                            dr.spec_accepted++;
+                            bool s = emit_token(draft_buf[i], /*feed_eos_immediately=*/false);
+                            if (s || dr.gen_toks >= max_tokens) {
+                                stopped_mid = true;
+                                break;
+                            }
+                        } else {
+                            next_tok = cand_tok;
+                            break;
+                        }
+                    }
+                    drafter.on_verify_result(accepted);
+
+                    if (stopped_mid) {
+                        if (dr.hit_eos && accepted < k) {
+                            eng.restore_ssm_gpu(saved_pos);
+                            eng.forward_chunk(verify_toks, accepted + 1, false);
+                        }
+                        break;
+                    }
+
+                    if (accepted == k) {
+                        pending_tok = sampler.sample(h_verify_logits.data() + (size_t)k * n_vocab, n_vocab, sp);
+                    } else {
+                        eng.restore_ssm_gpu(saved_pos);
+                        eng.forward_chunk(verify_toks, accepted + 1, false);
+                        pending_tok = next_tok;
+                    }
+                }
+            }
+        }
+        auto tg1 = std::chrono::steady_clock::now();
+        dr.tg_ms = std::chrono::duration<double, std::milli>(tg1 - tg0).count();
+        return dr;
     };
 
     svr.Post("/v1/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {
@@ -295,7 +659,8 @@ int run_http_server(EngineT& eng, const NanoTokenizer& tok,
         sp.seed        = body.value("seed", (uint64_t)0);
         sp.thinking_budget_tokens = body.value("thinking_budget_tokens", -1);
 
-        std::string prompt_str = format_mistral5_chat(body);
+        std::vector<std::vector<uint8_t>> raw_images;
+        std::string prompt_str = format_mistral5_chat(body, &raw_images);
         const bool inject_empty_think = (sp.thinking_budget_tokens == 0);
         const std::string prompt_str_with_think = inject_empty_think ? (prompt_str + "[THINK][/THINK]") : prompt_str;
 
@@ -316,95 +681,25 @@ int run_http_server(EngineT& eng, const NanoTokenizer& tok,
             std::vector<int32_t> prompt_ids;
             int cached_n = 0;
             double pp_ms = 0.0;
-            if (!prefill_with_cache(prompt_str, inject_empty_think, prompt_ids, cached_n, pp_ms)) {
+            if (!prefill_with_cache(prompt_str, raw_images, inject_empty_think, prompt_ids, cached_n, pp_ms)) {
                 res.status = 400;
                 res.set_content(json({{"error", {{"message", "Prompt exceeds max_ctx"}}}}).dump(), "application/json");
                 return;
             }
             int pp_eval = (int)prompt_ids.size() - cached_n;
 
-            NanoSampler sampler(sp.seed);
-            std::vector<int32_t> full_seq = prompt_ids;
-            std::string reasoning, content, tool_raw, raw_gen;
-            bool in_think = false, in_tools = false, hit_eos = false;
-            int think_toks = 0, gen_toks = 0;
-            std::string finish_reason = "length";
-
-            auto tg0 = std::chrono::steady_clock::now();
-            for (int g = 0; g < max_tokens && eng.cur_pos < eng.max_ctx - 1; ++g) {
-                eng.copy_logits_to_host(h_logits.data());
-                int32_t next_tok = sampler.sample(h_logits.data(), eng.hp.n_vocab, sp);
-
-                // Enforce thinking_budget_tokens
-                if (in_think && sp.thinking_budget_tokens > 0 && think_toks >= sp.thinking_budget_tokens &&
-                    next_tok != NanoTokenizer::TOK_THINK_END) {
-                    next_tok = NanoTokenizer::TOK_THINK_END;
-                }
-
-                full_seq.push_back(next_tok);
-                gen_toks++;
-
-                if (next_tok == NanoTokenizer::TOK_EOS) {
-                    if (eng.cur_pos < eng.max_ctx - 1) eng.forward_logits(&next_tok, 1);
-                    raw_gen += "</s>";
-                    hit_eos = true;
-                    finish_reason = in_tools ? "tool_calls" : "stop";
-                    break;
-                }
-                if (next_tok == NanoTokenizer::TOK_THINK) {
-                    in_think = true;
-                    raw_gen += "[THINK]";
-                } else if (next_tok == NanoTokenizer::TOK_THINK_END) {
-                    in_think = false;
-                    raw_gen += "[/THINK]";
-                } else if (next_tok == NanoTokenizer::TOK_TCALLS) {
-                    in_tools = true;
-                    raw_gen += "[TOOL_CALLS]";
-                    if (!tool_raw.empty()) tool_raw += "[TOOL_CALLS]";
-                } else if (in_tools) {
-                    if (next_tok == NanoTokenizer::TOK_CALL_ID) { tool_raw += "[CALL_ID]"; raw_gen += "[CALL_ID]"; }
-                    else if (next_tok == NanoTokenizer::TOK_ARGS) { tool_raw += "[ARGS]"; raw_gen += "[ARGS]"; }
-                    else { std::string s = tok.decode_token(next_tok); tool_raw += s; raw_gen += s; }
-                } else if (in_think) {
-                    think_toks++;
-                    std::string s = tok.decode_token(next_tok);
-                    reasoning += s;
-                    raw_gen += s;
-                } else {
-                    std::string s = tok.decode_token(next_tok);
-                    content += s;
-                    raw_gen += s;
-                }
-
-                bool hit_stop = false;
-                for (const auto& s : stop_seqs) {
-                    if (!s.empty() && content.size() >= s.size() &&
-                        content.compare(content.size() - s.size(), s.size(), s) == 0) {
-                        content.resize(content.size() - s.size());
-                        finish_reason = "stop";
-                        hit_stop = true;
-                        break;
-                    }
-                }
-                if (hit_stop) break;
-
-                if (g + 1 < max_tokens && eng.cur_pos < eng.max_ctx - 1) {
-                    eng.forward_logits(&next_tok, 1);
-                }
-            }
-            auto tg1 = std::chrono::steady_clock::now();
-            double tg_ms = std::chrono::duration<double, std::milli>(tg1 - tg0).count();
+            DecodeResult dr = run_decode(prompt_ids, max_tokens, sp, stop_seqs, nullptr, nullptr);
 
             // Save SSM snapshot for instant multi-turn prefix reuse!
-            if (hit_eos) {
-                eng.save_snapshot(eng.snap_turn, prompt_str + raw_gen, full_seq);
+            if (dr.hit_eos) {
+                eng.save_snapshot(eng.snap_turn, prompt_str + dr.raw_gen, dr.full_seq);
             }
 
-            json msg = {{"role", "assistant"}, {"content", content}};
-            if (!reasoning.empty()) msg["reasoning_content"] = reasoning;
-            if (in_tools && !tool_raw.empty()) {
-                msg["tool_calls"] = parse_mistral5_tool_calls(tool_raw);
-                finish_reason = "tool_calls";
+            json msg = {{"role", "assistant"}, {"content", dr.content}};
+            if (!dr.reasoning.empty()) msg["reasoning_content"] = dr.reasoning;
+            if (dr.tools.has_calls()) {
+                msg["tool_calls"] = dr.tools.to_json();
+                dr.finish_reason = "tool_calls";
             }
 
             json resp = {
@@ -415,21 +710,24 @@ int run_http_server(EngineT& eng, const NanoTokenizer& tok,
                 {"choices", json::array({{
                     {"index", 0},
                     {"message", msg},
-                    {"finish_reason", finish_reason}
+                    {"finish_reason", dr.finish_reason}
                 }})},
                 {"usage", {
                     {"prompt_tokens", (int)prompt_ids.size()},
-                    {"completion_tokens", gen_toks},
-                    {"total_tokens", (int)prompt_ids.size() + gen_toks}
+                    {"completion_tokens", dr.gen_toks},
+                    {"total_tokens", (int)prompt_ids.size() + dr.gen_toks}
                 }},
                 {"timings", {
                     {"cache_n", cached_n},
                     {"prompt_n", pp_eval},
                     {"prompt_ms", pp_ms},
                     {"prompt_per_second", pp_ms > 0 ? (pp_eval * 1000.0 / pp_ms) : 0.0},
-                    {"predicted_n", gen_toks},
-                    {"predicted_ms", tg_ms},
-                    {"predicted_per_second", tg_ms > 0 ? (gen_toks * 1000.0 / tg_ms) : 0.0}
+                    {"predicted_n", dr.gen_toks},
+                    {"predicted_ms", dr.tg_ms},
+                    {"predicted_per_second", dr.tg_ms > 0 ? (dr.gen_toks * 1000.0 / dr.tg_ms) : 0.0},
+                    {"spec_rounds", dr.spec_rounds},
+                    {"spec_drafted", dr.spec_drafted},
+                    {"spec_accepted", dr.spec_accepted}
                 }}
             };
             res.set_content(resp.dump(), "application/json");
@@ -438,12 +736,12 @@ int run_http_server(EngineT& eng, const NanoTokenizer& tok,
 
         // Streaming SSE mode
         res.set_chunked_content_provider("text/event-stream",
-            [&, prompt_str, prompt_str_with_think, inject_empty_think, max_tokens, sp, stop_seqs, req_id, created](size_t, httplib::DataSink& sink) -> bool {
+            [&, prompt_str, raw_images, prompt_str_with_think, inject_empty_think, max_tokens, sp, stop_seqs, req_id, created](size_t, httplib::DataSink& sink) -> bool {
                 std::lock_guard<std::mutex> lk(eng_mtx);
                 std::vector<int32_t> prompt_ids;
                 int cached_n = 0;
                 double pp_ms = 0.0;
-                if (!prefill_with_cache(prompt_str, inject_empty_think, prompt_ids, cached_n, pp_ms)) {
+                if (!prefill_with_cache(prompt_str, raw_images, inject_empty_think, prompt_ids, cached_n, pp_ms)) {
                     const char* err = "data: {\"error\":{\"message\":\"Prompt exceeds max_ctx\"}}\n\ndata: [DONE]\n\n";
                     sink.write(err, strlen(err));
                     sink.done();
@@ -471,104 +769,57 @@ int run_http_server(EngineT& eng, const NanoTokenizer& tok,
 
                 send_chunk(json({{"role", "assistant"}}), nullptr);
 
-                NanoSampler sampler(sp.seed);
-                std::vector<int32_t> full_seq = prompt_ids;
-                std::string tool_raw, utf8_buf, raw_gen;
-                bool in_think = false, in_tools = false, hit_eos = false;
-                int think_toks = 0, gen_toks = 0;
-                std::string finish_reason = "length";
-
-                auto tg0 = std::chrono::steady_clock::now();
-                for (int g = 0; g < max_tokens && eng.cur_pos < eng.max_ctx - 1; ++g) {
-                    eng.copy_logits_to_host(h_logits.data());
-                    int32_t next_tok = sampler.sample(h_logits.data(), eng.hp.n_vocab, sp);
-
-                    if (in_think && sp.thinking_budget_tokens > 0 && think_toks >= sp.thinking_budget_tokens &&
-                        next_tok != NanoTokenizer::TOK_THINK_END) {
-                        next_tok = NanoTokenizer::TOK_THINK_END;
+                std::string utf8_buf;
+                auto on_stream_text = [&](bool is_think, const std::string& s) {
+                    utf8_buf += s;
+                    size_t valid_len = utf8_buf.size();
+                    while (valid_len > 0) {
+                        unsigned char b = (unsigned char)utf8_buf[valid_len - 1];
+                        if ((b & 0x80) == 0) break;
+                        size_t start = valid_len - 1;
+                        while (start > 0 && ((unsigned char)utf8_buf[start] & 0xC0) == 0x80) start--;
+                        unsigned char lead = (unsigned char)utf8_buf[start];
+                        size_t expected = ((lead & 0xE0) == 0xC0) ? 2 : ((lead & 0xF0) == 0xE0) ? 3 : ((lead & 0xF8) == 0xF0) ? 4 : 1;
+                        if (valid_len - start >= expected) break;
+                        valid_len = start;
                     }
-
-                    full_seq.push_back(next_tok);
-                    gen_toks++;
-
-                    if (next_tok == NanoTokenizer::TOK_EOS) {
-                        if (eng.cur_pos < eng.max_ctx - 1) eng.forward_logits(&next_tok, 1);
-                        raw_gen += "</s>";
-                        hit_eos = true;
-                        finish_reason = in_tools ? "tool_calls" : "stop";
-                        break;
+                    if (valid_len > 0) {
+                        std::string piece = utf8_buf.substr(0, valid_len);
+                        utf8_buf.erase(0, valid_len);
+                        if (is_think) send_chunk(json({{"reasoning_content", piece}}), nullptr);
+                        else          send_chunk(json({{"content", piece}}), nullptr);
                     }
-                    if (next_tok == NanoTokenizer::TOK_THINK) {
-                        in_think = true;
-                        raw_gen += "[THINK]";
-                        utf8_buf.clear();
-                    } else if (next_tok == NanoTokenizer::TOK_THINK_END) {
-                        in_think = false;
-                        raw_gen += "[/THINK]";
-                        utf8_buf.clear();
-                    } else if (next_tok == NanoTokenizer::TOK_TCALLS) {
-                        in_tools = true;
-                        raw_gen += "[TOOL_CALLS]";
-                        if (!tool_raw.empty()) tool_raw += "[TOOL_CALLS]";
-                    } else if (in_tools) {
-                        if (next_tok == NanoTokenizer::TOK_CALL_ID) { tool_raw += "[CALL_ID]"; raw_gen += "[CALL_ID]"; }
-                        else if (next_tok == NanoTokenizer::TOK_ARGS) { tool_raw += "[ARGS]"; raw_gen += "[ARGS]"; }
-                        else { std::string s = tok.decode_token(next_tok); tool_raw += s; raw_gen += s; }
-                    } else {
-                        if (in_think) think_toks++;
-                        std::string s = tok.decode_token(next_tok);
-                        raw_gen += s;
-                        utf8_buf += s;
-                        // Flush complete UTF-8 sequences only (never split multi-byte emojis/UTF-8 across SSE chunks)
-                        size_t valid_len = utf8_buf.size();
-                        while (valid_len > 0) {
-                            unsigned char b = (unsigned char)utf8_buf[valid_len - 1];
-                            if ((b & 0x80) == 0) break;
-                            size_t start = valid_len - 1;
-                            while (start > 0 && ((unsigned char)utf8_buf[start] & 0xC0) == 0x80) start--;
-                            unsigned char lead = (unsigned char)utf8_buf[start];
-                            size_t expected = ((lead & 0xE0) == 0xC0) ? 2 : ((lead & 0xF0) == 0xE0) ? 3 : ((lead & 0xF8) == 0xF0) ? 4 : 1;
-                            if (valid_len - start >= expected) break;
-                            valid_len = start;
-                        }
-                        if (valid_len > 0) {
-                            std::string piece = utf8_buf.substr(0, valid_len);
-                            utf8_buf.erase(0, valid_len);
-                            if (in_think) send_chunk(json({{"reasoning_content", piece}}), nullptr);
-                            else          send_chunk(json({{"content", piece}}), nullptr);
-                        }
-                    }
+                };
+                auto on_stream_boundary = [&]() { utf8_buf.clear(); };
 
-                    if (g + 1 < max_tokens && eng.cur_pos < eng.max_ctx - 1) {
-                        eng.forward_logits(&next_tok, 1);
-                    }
-                }
-                auto tg1 = std::chrono::steady_clock::now();
-                double tg_ms = std::chrono::duration<double, std::milli>(tg1 - tg0).count();
+                DecodeResult dr = run_decode(prompt_ids, max_tokens, sp, stop_seqs, on_stream_text, on_stream_boundary);
 
-                if (hit_eos) {
-                    eng.save_snapshot(eng.snap_turn, prompt_str + raw_gen, full_seq);
+                if (dr.hit_eos) {
+                    eng.save_snapshot(eng.snap_turn, prompt_str + dr.raw_gen, dr.full_seq);
                 }
 
-                if (in_tools && !tool_raw.empty()) {
-                    send_chunk(json({{"tool_calls", parse_mistral5_tool_calls(tool_raw)}}), nullptr);
-                    finish_reason = "tool_calls";
+                if (dr.tools.has_calls()) {
+                    send_chunk(json({{"tool_calls", dr.tools.to_json()}}), nullptr);
+                    dr.finish_reason = "tool_calls";
                 }
                 json usage = {
                     {"prompt_tokens", (int)prompt_ids.size()},
-                    {"completion_tokens", gen_toks},
-                    {"total_tokens", (int)prompt_ids.size() + gen_toks}
+                    {"completion_tokens", dr.gen_toks},
+                    {"total_tokens", (int)prompt_ids.size() + dr.gen_toks}
                 };
                 json timings = {
                     {"cache_n", cached_n},
                     {"prompt_n", pp_eval},
                     {"prompt_ms", pp_ms},
                     {"prompt_per_second", pp_ms > 0 ? (pp_eval * 1000.0 / pp_ms) : 0.0},
-                    {"predicted_n", gen_toks},
-                    {"predicted_ms", tg_ms},
-                    {"predicted_per_second", tg_ms > 0 ? (gen_toks * 1000.0 / tg_ms) : 0.0}
+                    {"predicted_n", dr.gen_toks},
+                    {"predicted_ms", dr.tg_ms},
+                    {"predicted_per_second", dr.tg_ms > 0 ? (dr.gen_toks * 1000.0 / dr.tg_ms) : 0.0},
+                    {"spec_rounds", dr.spec_rounds},
+                    {"spec_drafted", dr.spec_drafted},
+                    {"spec_accepted", dr.spec_accepted}
                 };
-                send_chunk(json::object(), finish_reason, &usage, &timings);
+                send_chunk(json::object(), dr.finish_reason, &usage, &timings);
                 const char* done = "data: [DONE]\n\n";
                 sink.write(done, strlen(done));
                 sink.done();
@@ -576,8 +827,8 @@ int run_http_server(EngineT& eng, const NanoTokenizer& tok,
             });
     });
 
-    fprintf(stderr, "strata-nano HTTP server listening on http://%s:%d (alias=%s, max_ctx=%d, max_batch=%d)\n",
-            host.c_str(), port, alias.c_str(), eng.max_ctx, eng.max_batch);
+    fprintf(stderr, "strata-nano HTTP server listening on http://%s:%d (alias=%s, max_ctx=%d, max_batch=%d, spec_max=%d, prompt_cache_every=%d)\n",
+            host.c_str(), port, alias.c_str(), eng.max_ctx, eng.max_batch, eng.spec_max, eng.prompt_cache_every);
     svr.listen(host, port);
     return 0;
 }

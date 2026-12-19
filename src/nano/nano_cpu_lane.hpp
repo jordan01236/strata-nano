@@ -31,6 +31,14 @@ public:
         float weight;
     };
 
+    struct BatchMissJob {
+        const uint8_t* w_up;
+        const uint8_t* w_down;
+        int m;
+        int tok_idx[16];
+        float weight[16];
+    };
+
     ~NanoCpuLane() { shutdown(); }
 
     bool init(int exp_up_type, int exp_down_type, int L, int F, int threads = 8) {
@@ -46,10 +54,14 @@ public:
             return false;
         }
         n_threads = std::max(1, std::min(threads, 16));
-        x_q.resize(fmt_up.h_bytes);
+        x_q.resize(16 * fmt_up.h_bytes);
         h_buf.resize(16 * (size_t)F);
         h_q.resize(16 * fmt_down.h_bytes);
         y_buf.resize(16 * (size_t)L);
+        thr_h.resize((size_t)n_threads * 16 * (size_t)F);
+        thr_hq.resize((size_t)n_threads * 16 * fmt_down.h_bytes);
+        thr_y.resize((size_t)n_threads * 16 * (size_t)L);
+        thr_acc.resize((size_t)n_threads * 16 * (size_t)L);
 
         stop_flag = false;
         gen_id = 0;
@@ -105,22 +117,61 @@ public:
         }
     }
 
+    // Batched multi-token (2 <= T <= 16) CPU MoE miss lane: evaluates each unique missed expert ONCE
+    // across all m tokens that routed to it using Strata's multi-token AVX-512/AVX2 gg_cpu_down kernels!
+    void run_misses_batch(const float* h_latent_batch, int T,
+                          const BatchMissJob* jobs, int n_jobs,
+                          int L, int F, float clamp_val, float* out_acc_batch) {
+        memset(out_acc_batch, 0, (size_t)T * L * sizeof(float));
+        if (n_jobs <= 0 || T <= 0) return;
+
+        // Quantize all T token latents ONCE
+        for (int t = 0; t < T; ++t) {
+            strata::ds4::gguf::gg_cpu_quant(fmt_up.d_act, h_latent_batch + (size_t)t * L,
+                                            L, x_q.data() + (size_t)t * fmt_up.h_bytes);
+        }
+
+        cur_batch_jobs = jobs;
+        cur_n_jobs = n_jobs;
+        cur_T = T;
+        cur_L = L;
+        cur_F = F;
+        cur_clamp = clamp_val;
+        batch_next.store(0, std::memory_order_relaxed);
+
+        run_parallel(4);
+
+        // Reduce per-thread accumulators into out_acc_batch[T, L]
+        const size_t tl = (size_t)T * L;
+        for (int tid = 0; tid < n_threads; ++tid) {
+            const float* ta = thr_acc.data() + (size_t)tid * 16 * L;
+            for (size_t i = 0; i < tl; ++i) out_acc_batch[i] += ta[i];
+        }
+    }
+
 private:
     std::vector<uint8_t> x_q;
     std::vector<float>   h_buf;
     std::vector<uint8_t> h_q;
     std::vector<float>   y_buf;
+    std::vector<float>   thr_h;
+    std::vector<uint8_t> thr_hq;
+    std::vector<float>   thr_y;
+    std::vector<float>   thr_acc;
 
     std::vector<std::thread> workers;
     std::mutex mtx;
     std::condition_variable cv;
     std::atomic<int> done_cnt{0};
+    std::atomic<int> batch_next{0};
     uint64_t gen_id = 0;
     bool stop_flag = false;
 
     int cur_phase = 0;
     const MissJob* cur_jobs = nullptr;
+    const BatchMissJob* cur_batch_jobs = nullptr;
     int cur_n_jobs = 0;
+    int cur_T = 1;
     int cur_L = 0, cur_F = 0;
     float cur_clamp = 16.0f;
 
@@ -170,6 +221,48 @@ private:
                 float* yj = y_buf.data() + (size_t)j * cur_L;
                 float* out_ptrs[1] = { yj };
                 strata::ds4::gguf::gg_cpu_down(fmt_down, cur_jobs[j].w_down, &hq_ptr, 1, out_ptrs, lo, hi);
+            }
+        } else if (cur_phase == 4) {
+            // Dynamic work-stealing across unique missed experts (loads each expert's weights ONCE for all m tokens!)
+            float* my_h   = thr_h.data()   + (size_t)tid * 16 * cur_F;
+            uint8_t* my_hq = thr_hq.data() + (size_t)tid * 16 * fmt_down.h_bytes;
+            float* my_y   = thr_y.data()   + (size_t)tid * 16 * cur_L;
+            float* my_acc = thr_acc.data() + (size_t)tid * 16 * cur_L;
+            memset(my_acc, 0, (size_t)cur_T * cur_L * sizeof(float));
+
+            const void* xq_ptrs[16];
+            float* h_ptrs[16];
+            const void* hq_ptrs[16];
+            float* y_ptrs[16];
+
+            while (true) {
+                int j = batch_next.fetch_add(1, std::memory_order_relaxed);
+                if (j >= cur_n_jobs) break;
+                const auto& job = cur_batch_jobs[j];
+                const int m = job.m;
+                for (int k = 0; k < m; ++k) {
+                    xq_ptrs[k] = x_q.data() + (size_t)job.tok_idx[k] * fmt_up.h_bytes;
+                    h_ptrs[k]  = my_h + (size_t)k * cur_F;
+                    hq_ptrs[k] = my_hq + (size_t)k * fmt_down.h_bytes;
+                    y_ptrs[k]  = my_y + (size_t)k * cur_L;
+                }
+                strata::ds4::gguf::gg_cpu_down(fmt_up, job.w_up, xq_ptrs, m, h_ptrs, 0, cur_F);
+                for (int k = 0; k < m; ++k) {
+                    float* hk = h_ptrs[k];
+                    for (int r = 0; r < cur_F; ++r) {
+                        float xi = hk[r];
+                        float v = (xi > 0.0f) ? (cur_clamp * std::tanh(xi / cur_clamp)) : 0.0f;
+                        hk[r] = v * v;
+                    }
+                    strata::ds4::gguf::gg_cpu_quant(fmt_down.d_act, hk, cur_F, my_hq + (size_t)k * fmt_down.h_bytes);
+                }
+                strata::ds4::gguf::gg_cpu_down(fmt_down, job.w_down, hq_ptrs, m, y_ptrs, 0, cur_L);
+                for (int k = 0; k < m; ++k) {
+                    float w = job.weight[k];
+                    const float* yk = y_ptrs[k];
+                    float* dst = my_acc + (size_t)job.tok_idx[k] * cur_L;
+                    for (int c = 0; c < cur_L; ++c) dst[c] += w * yk[c];
+                }
             }
         }
     }

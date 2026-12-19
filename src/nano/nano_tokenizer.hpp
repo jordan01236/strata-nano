@@ -24,6 +24,9 @@ public:
     static constexpr int32_t TOK_TRES        = 7;
     static constexpr int32_t TOK_TRES_END    = 8;
     static constexpr int32_t TOK_TCALLS      = 9;
+    static constexpr int32_t TOK_IMG         = 10;
+    static constexpr int32_t TOK_IMG_BREAK   = 12;
+    static constexpr int32_t TOK_IMG_END     = 13;
     static constexpr int32_t TOK_SYS         = 17;
     static constexpr int32_t TOK_SYS_END     = 18;
     static constexpr int32_t TOK_TCONTENT    = 19;

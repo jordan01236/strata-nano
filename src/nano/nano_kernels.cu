@@ -1270,6 +1270,123 @@ __global__ void k_argmax_f32(const float* __restrict__ logits, int32_t* out_id, 
     if (tid == 0) *out_id = sm_idx[0];
 }
 
+// ---------------------------------------------------------------------------
+// 8. Pixtral Vision Encoder Kernels
+// ---------------------------------------------------------------------------
+// 2D interleaved RoPE for Pixtral ViT: qk [N, n_head, head_dim=128]
+__global__ void k_pixtral_rope_2d(float* __restrict__ qk, int N, int n_head, int D, int nw, float freq_base) {
+    int p = blockIdx.x;
+    int h = blockIdx.y;
+    int i = threadIdx.x; // 0..D/2-1 (0..63), each thread rotates 1 pair (2*i, 2*i+1)
+    if (p >= N || h >= n_head || i >= (D >> 1)) return;
+
+    int py = p / nw;
+    int px = p % nw;
+    int half_pairs = D >> 2; // 32
+    float pos, freq;
+    if (i < half_pairs) {
+        pos  = (float)py;
+        freq = powf(freq_base, -2.0f * (float)(2 * i) / (float)D);
+    } else {
+        int j = i - half_pairs;
+        pos  = (float)px;
+        freq = powf(freq_base, -2.0f * (float)(2 * j + 1) / (float)D);
+    }
+    float ang = pos * freq;
+    float cs = cosf(ang), sn = sinf(ang);
+    float* ptr = qk + ((size_t)p * n_head + h) * D;
+    float x0 = ptr[2 * i];
+    float x1 = ptr[2 * i + 1];
+    ptr[2 * i]     = x0 * cs - x1 * sn;
+    ptr[2 * i + 1] = x0 * sn + x1 * cs;
+}
+
+// Bidirectional softmax F32 -> FP16: scores [rows, cols] -> probs [rows, cols]
+__global__ void k_pixtral_softmax_f32_to_f16(const float* __restrict__ scores,
+                                             uint16_t* __restrict__ probs,
+                                             int cols) {
+    int r = blockIdx.x;
+    int tid = threadIdx.x;
+    int lane = tid & 31, wid = tid >> 5;
+    const float* srow = scores + (size_t)r * cols;
+    uint16_t*    prow = probs  + (size_t)r * cols;
+    __shared__ float sm[32];
+
+    float lmax = -FLT_MAX;
+    for (int c = tid; c < cols; c += blockDim.x) lmax = fmaxf(lmax, srow[c]);
+    lmax = warp_max32(lmax);
+    if (lane == 0) sm[wid] = lmax;
+    __syncthreads();
+    if (wid == 0) {
+        float m = (lane < (blockDim.x >> 5)) ? sm[lane] : -FLT_MAX;
+        m = warp_max32(m);
+        if (lane == 0) sm[0] = m;
+    }
+    __syncthreads();
+    float m_max = sm[0];
+
+    float lsum = 0.0f;
+    for (int c = tid; c < cols; c += blockDim.x) lsum += expf(srow[c] - m_max);
+    lsum = warp_sum32(lsum);
+    if (lane == 0) sm[wid] = lsum;
+    __syncthreads();
+    if (wid == 0) {
+        float t = (lane < (blockDim.x >> 5)) ? sm[lane] : 0.0f;
+        t = warp_sum32(t);
+        if (lane == 0) sm[0] = (t > 0.0f) ? (1.0f / t) : 0.0f;
+    }
+    __syncthreads();
+    float inv = sm[0];
+
+    for (int c = tid; c < cols; c += blockDim.x) {
+        prow[c] = f32_to_f16_bits(expf(srow[c] - m_max) * inv);
+    }
+}
+
+__global__ void k_pixtral_swiglu(const float* __restrict__ gate, const float* __restrict__ up,
+                                 float* __restrict__ out, size_t n) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = siluf_dev(gate[i]) * up[i];
+}
+
+__global__ void k_pixtral_gelu(float* __restrict__ x, size_t n) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float v = x[i];
+        x[i] = 0.5f * v * (1.0f + erff(v * 0.7071067811865475f));
+    }
+}
+
+// 2x2 spatial patch merge matching ggml_im2col on [x, y, dim]:
+// dst[(by*(nw/2)+bx), c*4 + dy*2 + dx] = src[(2*by+dy)*nw + (2*bx+dx), c]
+__global__ void k_pixtral_patch_merge_2x2(const float* __restrict__ src, float* __restrict__ dst,
+                                          int nh, int nw, int dim) {
+    int out_w = nw >> 1;
+    int out_h = nh >> 1;
+    int b = blockIdx.y; // 0 .. out_h*out_w - 1
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= out_h * out_w || c >= dim) return;
+    int by = b / out_w;
+    int bx = b % out_w;
+    float* drow = dst + (size_t)b * (dim * 4) + c * 4;
+    drow[0] = src[((size_t)(2 * by + 0) * nw + (2 * bx + 0)) * dim + c];
+    drow[1] = src[((size_t)(2 * by + 0) * nw + (2 * bx + 1)) * dim + c];
+    drow[2] = src[((size_t)(2 * by + 1) * nw + (2 * bx + 0)) * dim + c];
+    drow[3] = src[((size_t)(2 * by + 1) * nw + (2 * bx + 1)) * dim + c];
+}
+
+__global__ void k_inject_embd_to_streams(const float* __restrict__ embd, float* __restrict__ streams,
+                                         int start_t, int n_toks, int n_embd, int n_stream) {
+    int i = blockIdx.y;
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_toks || c >= n_embd) return;
+    float v = embd[(size_t)i * n_embd + c];
+    size_t t = (size_t)(start_t + i);
+    for (int s = 0; s < n_stream; ++s) {
+        streams[(t * n_stream + s) * n_embd + c] = v;
+    }
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -1494,6 +1611,34 @@ void gather_f32_to_f16(const float* src, const int32_t* tok_idx, uint16_t* dst,
 
 void argmax_f32(const float* logits, int32_t* d_out_id, int n_vocab, cudaStream_t s) {
     k_argmax_f32<<<1, 256, 0, s>>>(logits, d_out_id, n_vocab);
+}
+
+void pixtral_rope_2d(float* qk, int N, int n_head, int head_dim, int nw, float freq_base, cudaStream_t s) {
+    dim3 grd(N, n_head);
+    k_pixtral_rope_2d<<<grd, head_dim >> 1, 0, s>>>(qk, N, n_head, head_dim, nw, freq_base);
+}
+
+void pixtral_softmax_f32_to_f16(const float* scores, uint16_t* probs, int rows, int cols, cudaStream_t s) {
+    k_pixtral_softmax_f32_to_f16<<<rows, 256, 0, s>>>(scores, probs, cols);
+}
+
+void pixtral_swiglu(const float* gate, const float* up, float* out, size_t n, cudaStream_t s) {
+    k_pixtral_swiglu<<<(n + 255) / 256, 256, 0, s>>>(gate, up, out, n);
+}
+
+void pixtral_gelu_inplace(float* x, size_t n, cudaStream_t s) {
+    k_pixtral_gelu<<<(n + 255) / 256, 256, 0, s>>>(x, n);
+}
+
+void pixtral_patch_merge_2x2(const float* src, float* dst, int nh, int nw, int dim, cudaStream_t s) {
+    int n_out = (nh >> 1) * (nw >> 1);
+    dim3 blk(256), grd((dim + 255) / 256, n_out);
+    k_pixtral_patch_merge_2x2<<<grd, blk, 0, s>>>(src, dst, nh, nw, dim);
+}
+
+void inject_embd_to_streams(const float* embd, float* streams, int start_t, int n_toks, int n_embd, int n_stream, cudaStream_t s) {
+    dim3 blk(256), grd((n_embd + 255) / 256, n_toks);
+    k_inject_embd_to_streams<<<grd, blk, 0, s>>>(embd, streams, start_t, n_toks, n_embd, n_stream);
 }
 
 } // namespace strata::nano::k

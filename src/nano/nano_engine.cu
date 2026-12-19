@@ -2,6 +2,7 @@
 #include "nano_gguf.hpp"
 #include "nano_kernels.cuh"
 #include "nano_cpu_lane.hpp"
+#include "nano_vision.hpp"
 #include "nano_server.hpp"
 #include "../dsv41/ds4_iq.cuh"
 
@@ -187,8 +188,14 @@ public:
     int n_ssm_layers  = 0;
     std::vector<uint16_t*> d_k_cache, d_v_cache, d_ik_cache; // per attn layer
     std::vector<float*>    d_conv_state, d_ssm_state;        // per ssm layer
+    std::vector<float*>    d_conv_state_bak, d_ssm_state_bak; // GPU rollback backup for speculative verify
 
-    // Prefix-cache SSM snapshots on host (~21 MiB each for all 32 SSM layers)
+    static constexpr int MAX_VERIFY = 16;
+    static constexpr size_t MAX_MID_SNAPS = 12;
+    int spec_max = 8;               // max suffix-draft tokens per verify window (0 = disabled)
+    int prompt_cache_every = 8192;  // mid-prompt checkpoint interval in tokens (0 = disabled)
+
+    // Prefix-cache SSM snapshots on host (~30 MiB each for all 32 SSM layers)
     struct SsmSnapshot {
         std::string text;
         std::vector<int32_t> tokens;
@@ -197,6 +204,7 @@ public:
     };
     SsmSnapshot snap_turn;
     SsmSnapshot snap_sys;
+    std::vector<SsmSnapshot> mid_snaps;
 
     // Scratch buffers (d_work0 & d_work1 alias non-overlapping layer buffers)
     float*    d_work0   = nullptr;    // [max_batch, 16896]
@@ -222,6 +230,7 @@ public:
     float*    d_latent   = nullptr;   // [max_batch, 768]
     float*    d_latent_acc = nullptr; // [max_batch, 768]
     float*    d_logits   = nullptr;   // [262144]
+    float*    d_verify_logits = nullptr; // [MAX_VERIFY, 262144] for speculative verify
     int32_t*  d_tokens   = nullptr;   // [max_batch]
     int32_t*  d_argmax   = nullptr;   // [1]
 
@@ -262,6 +271,8 @@ public:
 
     MoECache cache;
     NanoCpuLane cpu_lane;
+    NanoVision vision;
+    struct EmbdSpan { int start_pos; int n_tokens; const float* data; };
     bool use_cpu_misses = false;
     int  cpu_threads    = 8;
     std::vector<uint16_t> exp_seen; // [n_layer * n_expert] frequency counter for smart GPU cache promotion
@@ -418,11 +429,19 @@ public:
         }
         d_conv_state.resize(n_ssm_layers);
         d_ssm_state.resize(n_ssm_layers);
+        if (spec_max > 0) {
+            d_conv_state_bak.resize(n_ssm_layers);
+            d_ssm_state_bak.resize(n_ssm_layers);
+        }
         const int ssm_ch = hp.ssm_n_group * (hp.ssm_d_state + hp.ssm_r * (hp.ssm_d_state + hp.ssm_d_inner / hp.ssm_n_group));
         const int ssm_v  = hp.ssm_d_inner / hp.ssm_n_group;
         for (int i = 0; i < n_ssm_layers; ++i) {
             HIP_CHECK(hipMalloc(&d_conv_state[i], (size_t)(hp.ssm_d_conv - 1) * ssm_ch * sizeof(float)));
             HIP_CHECK(hipMalloc(&d_ssm_state[i],  (size_t)hp.ssm_n_group * ssm_v * hp.ssm_d_state * sizeof(float)));
+            if (spec_max > 0) {
+                HIP_CHECK(hipMalloc(&d_conv_state_bak[i], (size_t)(hp.ssm_d_conv - 1) * ssm_ch * sizeof(float)));
+                HIP_CHECK(hipMalloc(&d_ssm_state_bak[i],  (size_t)hp.ssm_n_group * ssm_v * hp.ssm_d_state * sizeof(float)));
+            }
         }
         reset_state();
 
@@ -452,6 +471,9 @@ public:
         HIP_CHECK(hipMalloc(&d_latent,     (size_t)max_batch * hp.moe_latent * sizeof(float)));
         HIP_CHECK(hipMalloc(&d_latent_acc, (size_t)max_batch * hp.moe_latent * sizeof(float)));
         HIP_CHECK(hipMalloc(&d_logits,     (size_t)hp.n_vocab * sizeof(float)));
+        if (spec_max > 0) {
+            HIP_CHECK(hipMalloc(&d_verify_logits, (size_t)MAX_VERIFY * hp.n_vocab * sizeof(float)));
+        }
         HIP_CHECK(hipMalloc(&d_tokens,     (size_t)max_batch * sizeof(int32_t)));
         HIP_CHECK(hipMalloc(&d_argmax,     sizeof(int32_t)));
 
@@ -491,10 +513,10 @@ public:
         HIP_CHECK(hipHostMalloc(&h_top_w,          (size_t)max_batch * hp.n_expert_used * sizeof(float)));
         HIP_CHECK(hipHostMalloc(&h_sorted_tok_idx, (size_t)max_batch * hp.n_expert_used * sizeof(int32_t)));
         HIP_CHECK(hipHostMalloc(&h_sorted_tok_w,   (size_t)max_batch * hp.n_expert_used * sizeof(float)));
-        HIP_CHECK(hipHostMalloc(&h_latent,         (size_t)hp.moe_latent * sizeof(float)));
-        HIP_CHECK(hipHostMalloc(&h_cpu_latent_acc, (size_t)hp.moe_latent * sizeof(float)));
+        HIP_CHECK(hipHostMalloc(&h_latent,         (size_t)MAX_VERIFY * hp.moe_latent * sizeof(float)));
+        HIP_CHECK(hipHostMalloc(&h_cpu_latent_acc, (size_t)MAX_VERIFY * hp.moe_latent * sizeof(float)));
         HIP_CHECK(hipHostMalloc(&h_hit_w,          16 * sizeof(float)));
-        HIP_CHECK(hipMalloc(&d_cpu_latent_acc,     (size_t)hp.moe_latent * sizeof(float)));
+        HIP_CHECK(hipMalloc(&d_cpu_latent_acc,     (size_t)MAX_VERIFY * hp.moe_latent * sizeof(float)));
         HIP_CHECK(hipMalloc(&d_hit_w,              16 * sizeof(float)));
         exp_seen.assign((size_t)hp.n_layer * hp.n_expert, 0);
 
@@ -564,11 +586,66 @@ public:
         HIP_CHECK(hipStreamSynchronize(s_comp));
     }
 
+    void save_mid_snapshot(const std::vector<int32_t>& tokens) {
+        if (tokens.empty()) return;
+        for (const auto& s : mid_snaps) {
+            if (s.tokens.size() == tokens.size() &&
+                std::memcmp(s.tokens.data(), tokens.data(), tokens.size() * sizeof(int32_t)) == 0) {
+                return;
+            }
+        }
+        if (mid_snaps.size() >= MAX_MID_SNAPS) {
+            mid_snaps.erase(mid_snaps.begin());
+        }
+        mid_snaps.emplace_back();
+        save_snapshot(mid_snaps.back(), "", tokens);
+    }
+
+    // Fast GPU-to-GPU SSM state backup/restore (~0.04 ms) for speculative verify rollback
+    void save_ssm_gpu() {
+        const int ssm_ch = hp.ssm_n_group * (hp.ssm_d_state + hp.ssm_r * (hp.ssm_d_state + hp.ssm_d_inner / hp.ssm_n_group));
+        const int ssm_v  = hp.ssm_d_inner / hp.ssm_n_group;
+        size_t conv_b = (size_t)(hp.ssm_d_conv - 1) * ssm_ch * sizeof(float);
+        size_t ssm_b  = (size_t)hp.ssm_n_group * ssm_v * hp.ssm_d_state * sizeof(float);
+        for (int i = 0; i < n_ssm_layers; ++i) {
+            HIP_CHECK(hipMemcpyAsync(d_conv_state_bak[i], d_conv_state[i], conv_b, hipMemcpyDeviceToDevice, s_comp));
+            HIP_CHECK(hipMemcpyAsync(d_ssm_state_bak[i],  d_ssm_state[i],  ssm_b,  hipMemcpyDeviceToDevice, s_comp));
+        }
+    }
+
+    void restore_ssm_gpu(int target_pos) {
+        const int ssm_ch = hp.ssm_n_group * (hp.ssm_d_state + hp.ssm_r * (hp.ssm_d_state + hp.ssm_d_inner / hp.ssm_n_group));
+        const int ssm_v  = hp.ssm_d_inner / hp.ssm_n_group;
+        size_t conv_b = (size_t)(hp.ssm_d_conv - 1) * ssm_ch * sizeof(float);
+        size_t ssm_b  = (size_t)hp.ssm_n_group * ssm_v * hp.ssm_d_state * sizeof(float);
+        cur_pos = target_pos;
+        for (int i = 0; i < n_ssm_layers; ++i) {
+            HIP_CHECK(hipMemcpyAsync(d_conv_state[i], d_conv_state_bak[i], conv_b, hipMemcpyDeviceToDevice, s_comp));
+            HIP_CHECK(hipMemcpyAsync(d_ssm_state[i],  d_ssm_state_bak[i],  ssm_b,  hipMemcpyDeviceToDevice, s_comp));
+        }
+    }
+
+    // Speculative verification forward pass: evaluates T tokens (2 <= T <= MAX_VERIFY) and copies all T logit rows to host.
+    void forward_verify(const int32_t* h_tokens, int T, float* h_logits_out) {
+        (void)forward_chunk(h_tokens, T, false);
+        k::hc_read_rmsnorm(d_streams, d_hc_head_read, d_output_norm, d_cur, T, hp.n_embd, hp.n_stream, hp.rms_eps, s_comp);
+        for (int t = 0; t < T; ++t) {
+            k::q8_quant_32(d_cur + (size_t)t * hp.n_embd, d_xq, d_xd, 1, hp.n_embd, s_comp);
+            k::q8_0_gemv_dp4a(d_output, d_xq, d_xd, d_verify_logits + (size_t)t * hp.n_vocab, hp.n_vocab, hp.n_embd, s_comp);
+        }
+        HIP_CHECK(hipMemcpyAsync(h_logits_out, d_verify_logits, (size_t)T * hp.n_vocab * sizeof(float), hipMemcpyDeviceToHost, s_comp));
+        HIP_CHECK(hipStreamSynchronize(s_comp));
+    }
+
     void prefill_no_logits(const std::vector<int32_t>& tokens) {
         int n = (int)tokens.size();
         for (int off = 0; off < n; off += max_batch) {
             int chunk = std::min(max_batch, n - off);
-            (void)forward_chunk(tokens.data() + off, chunk, false);
+            if (chunk <= 24) {
+                for (int i = 0; i < chunk; ++i) (void)forward_chunk(&tokens[off + i], 1, false);
+            } else {
+                (void)forward_chunk(tokens.data() + off, chunk, false);
+            }
         }
     }
 
@@ -581,12 +658,22 @@ public:
         (void)forward_chunk(h_tokens, T, true);
     }
 
-    void prefill_logits(const std::vector<int32_t>& tokens) {
+    void prefill_logits(const std::vector<int32_t>& tokens, const std::vector<EmbdSpan>* embd_spans = nullptr) {
         int n = (int)tokens.size();
         for (int off = 0; off < n; off += max_batch) {
             int chunk = std::min(max_batch, n - off);
             bool last = (off + chunk == n);
-            (void)forward_chunk(tokens.data() + off, chunk, last);
+            bool has_img = false;
+            if (embd_spans && !embd_spans->empty()) {
+                for (const auto& sp : *embd_spans) {
+                    if (sp.start_pos < off + chunk && sp.start_pos + sp.n_tokens > off) { has_img = true; break; }
+                }
+            }
+            if (chunk <= 24 && !has_img) {
+                for (int i = 0; i < chunk; ++i) (void)forward_chunk(&tokens[off + i], 1, last && (i + 1 == chunk));
+            } else {
+                (void)forward_chunk(tokens.data() + off, chunk, last, embd_spans, off);
+            }
         }
     }
 
@@ -791,8 +878,8 @@ public:
         mm_q8(l.routed_down, d_short, d_latent, T, L, hp.n_embd);
         HIP_CHECK(hipMemcpyAsync(h_top_ids, d_top_ids, (size_t)T * K * sizeof(int32_t), hipMemcpyDeviceToHost, s_comp));
         HIP_CHECK(hipMemcpyAsync(h_top_w,   d_top_w,   (size_t)T * K * sizeof(float),   hipMemcpyDeviceToHost, s_comp));
-        if (T == 1 && use_cpu_misses && cpu_lane.available) {
-            HIP_CHECK(hipMemcpyAsync(h_latent, d_latent, (size_t)L * sizeof(float), hipMemcpyDeviceToHost, s_comp));
+        if (T <= MAX_VERIFY && use_cpu_misses && cpu_lane.available) {
+            HIP_CHECK(hipMemcpyAsync(h_latent, d_latent, (size_t)T * L * sizeof(float), hipMemcpyDeviceToHost, s_comp));
         }
         HIP_CHECK(hipEventRecord(ev_route, s_comp));
 
@@ -1046,38 +1133,97 @@ public:
                     k::scatter_add_weighted(d_exp_y_f32, tok_idx_ptr, tok_w_ptr, d_latent_acc, m, L, s_comp);
                 };
 
-                // Prime miss 0 on s_copy IMMEDIATELY so it overlaps with all GPU-cached expert hits!
-                if (n_miss > 0) {
-                    int e0 = active[miss_list[0]];
-                    HIP_CHECK(hipMemcpyAsync(d_exp_up_raw[0],   l.h_up_exps   + (size_t)e0 * l.exp_up_bytes,   l.exp_up_bytes,   hipMemcpyHostToDevice, s_copy));
-                    HIP_CHECK(hipMemcpyAsync(d_exp_down_raw[0], l.h_down_exps + (size_t)e0 * l.exp_down_bytes, l.exp_down_bytes, hipMemcpyHostToDevice, s_copy));
-                    HIP_CHECK(hipEventRecord(ev_copy[0], s_copy));
-                }
-
-                // 1. Run all GPU-cached experts first (zero PCIe wait, overlaps with miss 0 DMA!)
-                for (int idx = 0; idx < n_act; ++idx) {
-                    if (!cached_u[idx]) continue;
-                    int e = active[idx];
-                    run_one_prefill_exp(cached_u[idx], cached_d[idx], offsets[e], counts[e], false, 0);
-                }
-
-                // 2. Stream remaining uncached experts via double-buffered async PCIe
-                for (int mi = 0; mi < n_miss; ++mi) {
-                    int cur_b = mi & 1;
-                    int nxt_b = 1 - cur_b;
-                    int idx = miss_list[mi];
-                    int e = active[idx];
-
-                    if (mi + 1 < n_miss) {
-                        int en = active[miss_list[mi + 1]];
-                        if (mi >= 1) HIP_CHECK(hipStreamWaitEvent(s_copy, ev_comp[nxt_b], 0));
-                        HIP_CHECK(hipMemcpyAsync(d_exp_up_raw[nxt_b],   l.h_up_exps   + (size_t)en * l.exp_up_bytes,   l.exp_up_bytes,   hipMemcpyHostToDevice, s_copy));
-                        HIP_CHECK(hipMemcpyAsync(d_exp_down_raw[nxt_b], l.h_down_exps + (size_t)en * l.exp_down_bytes, l.exp_down_bytes, hipMemcpyHostToDevice, s_copy));
-                        HIP_CHECK(hipEventRecord(ev_copy[nxt_b], s_copy));
+                if (T <= MAX_VERIFY && use_cpu_misses && cpu_lane.available) {
+                    // Hybrid small-batch (speculative verify) path: GPU-cached experts on s_comp
+                    // concurrently with multi-token AVX-512/AVX2 CPU MoE lane for uncached misses (zero PCIe DMA!)
+                    HIP_CHECK(hipStreamWaitEvent(s_comp, ev_copy[1], 0));
+                    for (int idx = 0; idx < n_act; ++idx) {
+                        if (!cached_u[idx]) continue;
+                        int e = active[idx];
+                        run_one_prefill_exp(cached_u[idx], cached_d[idx], offsets[e], counts[e], false, 0);
                     }
 
-                    HIP_CHECK(hipStreamWaitEvent(s_comp, ev_copy[cur_b], 0));
-                    run_one_prefill_exp(d_exp_up_raw[cur_b], d_exp_down_raw[cur_b], offsets[e], counts[e], true, cur_b);
+                    if (n_miss > 0) {
+                        NanoCpuLane::BatchMissJob bjobs[160];
+                        int n_bjobs = 0;
+                        int promote_exps[16];
+                        int n_promote = 0;
+                        for (int mi = 0; mi < n_miss && n_bjobs < 160; ++mi) {
+                            int e = active[miss_list[mi]];
+                            auto& bj = bjobs[n_bjobs++];
+                            bj.w_up   = l.h_up_exps   + (size_t)e * l.exp_up_bytes;
+                            bj.w_down = l.h_down_exps + (size_t)e * l.exp_down_bytes;
+                            int off = offsets[e];
+                            int m   = std::min(counts[e], MAX_VERIFY);
+                            bj.m = m;
+                            for (int k = 0; k < m; ++k) {
+                                bj.tok_idx[k] = h_sorted_tok_idx[off + k];
+                                bj.weight[k]  = h_sorted_tok_w[off + k];
+                            }
+                            uint16_t& sc = exp_seen[(size_t)il * E + e];
+                            if (sc < 65535) sc++;
+                            if (n_promote < 2 && cache.n_slots > 0 && ((int)cache.map.size() < cache.n_slots || sc >= 2)) {
+                                promote_exps[n_promote++] = e;
+                            }
+                        }
+                        cpu_lane.run_misses_batch(h_latent, T, bjobs, n_bjobs, L, F, hp.relu_sqr_clamp, h_cpu_latent_acc);
+                        HIP_CHECK(hipMemcpyAsync(d_cpu_latent_acc, h_cpu_latent_acc, (size_t)T * L * sizeof(float), hipMemcpyHostToDevice, s_comp));
+                        k::add_inplace_f32(d_latent_acc, d_cpu_latent_acc, (size_t)T * L, s_comp);
+
+                        if (n_promote > 0) {
+                            bool need_evict = ((int)cache.map.size() + n_promote > cache.n_slots);
+                            if (need_evict) {
+                                HIP_CHECK(hipEventRecord(ev_comp[0], s_comp));
+                                HIP_CHECK(hipStreamWaitEvent(s_copy, ev_comp[0], 0));
+                            }
+                            for (int pi = 0; pi < n_promote; ++pi) {
+                                int e = promote_exps[pi];
+                                bool hit = false;
+                                int slot = cache.lookup_or_alloc(il, e, hit);
+                                if (!hit) {
+                                    uint8_t* su = cache.d_up   + (size_t)slot * l.exp_up_bytes;
+                                    uint8_t* sd = cache.d_down + (size_t)slot * l.exp_down_bytes;
+                                    HIP_CHECK(hipMemcpyAsync(su, l.h_up_exps   + (size_t)e * l.exp_up_bytes,   l.exp_up_bytes,   hipMemcpyHostToDevice, s_copy));
+                                    HIP_CHECK(hipMemcpyAsync(sd, l.h_down_exps + (size_t)e * l.exp_down_bytes, l.exp_down_bytes, hipMemcpyHostToDevice, s_copy));
+                                }
+                            }
+                            HIP_CHECK(hipEventRecord(ev_copy[1], s_copy));
+                        }
+                    }
+                } else {
+                    // Prime miss 0 on s_copy IMMEDIATELY so it overlaps with all GPU-cached expert hits!
+                    if (n_miss > 0) {
+                        int e0 = active[miss_list[0]];
+                        HIP_CHECK(hipMemcpyAsync(d_exp_up_raw[0],   l.h_up_exps   + (size_t)e0 * l.exp_up_bytes,   l.exp_up_bytes,   hipMemcpyHostToDevice, s_copy));
+                        HIP_CHECK(hipMemcpyAsync(d_exp_down_raw[0], l.h_down_exps + (size_t)e0 * l.exp_down_bytes, l.exp_down_bytes, hipMemcpyHostToDevice, s_copy));
+                        HIP_CHECK(hipEventRecord(ev_copy[0], s_copy));
+                    }
+
+                    // 1. Run all GPU-cached experts first (zero PCIe wait, overlaps with miss 0 DMA!)
+                    for (int idx = 0; idx < n_act; ++idx) {
+                        if (!cached_u[idx]) continue;
+                        int e = active[idx];
+                        run_one_prefill_exp(cached_u[idx], cached_d[idx], offsets[e], counts[e], false, 0);
+                    }
+
+                    // 2. Stream remaining uncached experts via double-buffered async PCIe
+                    for (int mi = 0; mi < n_miss; ++mi) {
+                        int cur_b = mi & 1;
+                        int nxt_b = 1 - cur_b;
+                        int idx = miss_list[mi];
+                        int e = active[idx];
+
+                        if (mi + 1 < n_miss) {
+                            int en = active[miss_list[mi + 1]];
+                            if (mi >= 1) HIP_CHECK(hipStreamWaitEvent(s_copy, ev_comp[nxt_b], 0));
+                            HIP_CHECK(hipMemcpyAsync(d_exp_up_raw[nxt_b],   l.h_up_exps   + (size_t)en * l.exp_up_bytes,   l.exp_up_bytes,   hipMemcpyHostToDevice, s_copy));
+                            HIP_CHECK(hipMemcpyAsync(d_exp_down_raw[nxt_b], l.h_down_exps + (size_t)en * l.exp_down_bytes, l.exp_down_bytes, hipMemcpyHostToDevice, s_copy));
+                            HIP_CHECK(hipEventRecord(ev_copy[nxt_b], s_copy));
+                        }
+
+                        HIP_CHECK(hipStreamWaitEvent(s_comp, ev_copy[cur_b], 0));
+                        run_one_prefill_exp(d_exp_up_raw[cur_b], d_exp_down_raw[cur_b], offsets[e], counts[e], true, cur_b);
+                    }
                 }
             }
         }
@@ -1093,9 +1239,22 @@ public:
     }
 
     // Forward pass for a chunk of T tokens (T <= max_batch). Returns argmax token for last token.
-    int32_t forward_chunk(const int32_t* h_tokens, int T, bool compute_logits = true) {
+    int32_t forward_chunk(const int32_t* h_tokens, int T, bool compute_logits = true,
+                          const std::vector<EmbdSpan>* embd_spans = nullptr, int chunk_off = 0) {
         HIP_CHECK(hipMemcpyAsync(d_tokens, h_tokens, (size_t)T * sizeof(int32_t), hipMemcpyHostToDevice, s_comp));
         k::embed_q8_0_to_streams(d_tok_embd, d_tokens, d_streams, T, hp.n_embd, hp.n_stream, s_comp);
+        if (embd_spans && !embd_spans->empty()) {
+            for (const auto& sp : *embd_spans) {
+                int lo = std::max(chunk_off, sp.start_pos);
+                int hi = std::min(chunk_off + T, sp.start_pos + sp.n_tokens);
+                if (lo < hi) {
+                    int cnt = hi - lo;
+                    const float* src = sp.data + (size_t)(lo - sp.start_pos) * hp.n_embd;
+                    HIP_CHECK(hipMemcpyAsync(d_work0, src, (size_t)cnt * hp.n_embd * sizeof(float), hipMemcpyHostToDevice, s_comp));
+                    k::inject_embd_to_streams(d_work0, d_streams, lo - chunk_off, cnt, hp.n_embd, hp.n_stream, s_comp);
+                }
+            }
+        }
 
         const int ssm_ch = hp.ssm_n_group * (hp.ssm_d_state + hp.ssm_r * (hp.ssm_d_state + hp.ssm_d_inner / hp.ssm_n_group));
         const int ssm_v  = hp.ssm_d_inner / hp.ssm_n_group;
@@ -1248,6 +1407,7 @@ public:
 // C entry point for nano_main.cpp
 extern "C" int strata_nano_cli_main(int argc, char** argv) {
     std::string model_path;
+    std::string mmproj_path;
     int n_prompt = 0;
     int n_gen = 32;
     int max_ctx = 16384;
@@ -1256,6 +1416,8 @@ extern "C" int strata_nano_cli_main(int argc, char** argv) {
     int port = 0;
     bool use_cpu_misses = false;
     int cpu_threads = 8;
+    int spec_max = -1; // auto: 8 when --cpu-misses is enabled, 0 otherwise
+    int prompt_cache_every = 8192;
     std::string host = "0.0.0.0";
     std::string alias = "nano-iq3";
     std::vector<int32_t> custom_tokens;
@@ -1263,6 +1425,7 @@ extern "C" int strata_nano_cli_main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "-m" && i + 1 < argc) model_path = argv[++i];
+        else if (a == "--mmproj" && i + 1 < argc) mmproj_path = argv[++i];
         else if (a == "-p" && i + 1 < argc) n_prompt = std::atoi(argv[++i]);
         else if (a == "-n" && i + 1 < argc) n_gen = std::atoi(argv[++i]);
         else if (a == "-c" && i + 1 < argc) max_ctx = std::atoi(argv[++i]);
@@ -1273,6 +1436,9 @@ extern "C" int strata_nano_cli_main(int argc, char** argv) {
         else if (a == "--alias" && i + 1 < argc) alias = argv[++i];
         else if (a == "--cpu-misses") use_cpu_misses = true;
         else if (a == "--cpu-threads" && i + 1 < argc) cpu_threads = std::atoi(argv[++i]);
+        else if (a == "--spec-max" && i + 1 < argc) spec_max = std::max(0, std::min(15, std::atoi(argv[++i])));
+        else if (a == "--no-spec") spec_max = 0;
+        else if (a == "--prompt-cache-every" && i + 1 < argc) prompt_cache_every = std::max(0, std::atoi(argv[++i]));
         else if (a == "--tokens" && i + 1 < argc) {
             std::string s = argv[++i];
             size_t pos = 0;
@@ -1294,7 +1460,12 @@ extern "C" int strata_nano_cli_main(int argc, char** argv) {
     eng.do_profile = (std::getenv("STRATA_NANO_PROFILE") != nullptr);
     eng.use_cpu_misses = use_cpu_misses;
     eng.cpu_threads = cpu_threads;
+    eng.spec_max = (spec_max >= 0) ? spec_max : (use_cpu_misses ? 12 : 0);
+    eng.prompt_cache_every = prompt_cache_every;
     if (!eng.load(model_path, max_ctx, max_batch, cache_mib)) return 1;
+    if (!mmproj_path.empty()) {
+        if (!eng.vision.load(mmproj_path)) return 1;
+    }
 
     if (port > 0) {
         auto tt0 = std::chrono::steady_clock::now();

@@ -142,4 +142,12 @@ void gather_f32_to_f16(const float* src, const int32_t* tok_idx, uint16_t* dst,
 // Argmax over [n_vocab] F32 logits -> d_out_id
 void argmax_f32(const float* logits, int32_t* d_out_id, int n_vocab, cudaStream_t s);
 
+// Pixtral Vision Encoder kernels (zero extra persistent VRAM)
+void pixtral_rope_2d(float* qk, int N, int n_head, int head_dim, int nw, float freq_base, cudaStream_t s);
+void pixtral_softmax_f32_to_f16(const float* scores, uint16_t* probs, int rows, int cols, cudaStream_t s);
+void pixtral_swiglu(const float* gate, const float* up, float* out, size_t n, cudaStream_t s);
+void pixtral_gelu_inplace(float* x, size_t n, cudaStream_t s);
+void pixtral_patch_merge_2x2(const float* src, float* dst, int nh, int nw, int dim, cudaStream_t s);
+void inject_embd_to_streams(const float* embd, float* streams, int start_t, int n_toks, int n_embd, int n_stream, cudaStream_t s);
+
 } // namespace strata::nano::k
