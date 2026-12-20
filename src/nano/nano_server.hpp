@@ -116,9 +116,6 @@ inline std::string format_mistral5_chat(const json& body, std::vector<std::vecto
                     out += "[TOOL_CALLS]";
                     if (tc.contains("function")) {
                         out += tc["function"].value("name", "");
-                        if (tc.contains("id") && tc["id"].is_string()) {
-                            out += "[CALL_ID]" + tc["id"].get<std::string>();
-                        }
                         std::string args = "{}";
                         if (tc["function"].contains("arguments")) {
                             const auto& a = tc["function"]["arguments"];
@@ -133,9 +130,6 @@ inline std::string format_mistral5_chat(const json& body, std::vector<std::vecto
             out += "</s>";
         } else if (role == "tool") {
             out += "[TOOL_RESULTS]";
-            if (m.contains("tool_call_id") && m["tool_call_id"].is_string()) {
-                out += "[CALL_ID]" + m["tool_call_id"].get<std::string>() + "[TOOL_CONTENT]";
-            }
             if (m.contains("content")) {
                 const auto& c = m["content"];
                 out += c.is_string() ? c.get<std::string>() : c.dump();
@@ -547,6 +541,12 @@ int run_http_server(EngineT& eng, const NanoTokenizer& tok,
                 dr.raw_gen += "[/THINK]";
                 if (on_stream_boundary) on_stream_boundary();
             } else if (tok_id == NanoTokenizer::TOK_TCALLS) {
+                if (dr.tools.calls.size() >= 32) {
+                    fprintf(stderr, "strata-nano: broke runaway tool-call loop (%zu calls)\n", dr.tools.calls.size());
+                    dr.finish_reason = "length";
+                    dr.hit_eos = false;
+                    return true;
+                }
                 dr.tools.on_tcalls();
                 dr.raw_gen += "[TOOL_CALLS]";
             } else if (dr.tools.active) {
