@@ -485,15 +485,44 @@ int run_http_server(EngineT& eng, const NanoTokenizer& tok,
                           int max_tokens, const SampleParams& sp,
                           const std::vector<std::string>& stop_seqs,
                           std::function<void(bool is_think, const std::string& piece)> on_stream_text,
-                          std::function<void()> on_stream_boundary) -> DecodeResult {
+                          std::function<void()> on_stream_boundary,
+                          std::function<bool()> is_aborted = nullptr) -> DecodeResult {
         DecodeResult dr;
         dr.full_seq = prompt_ids;
+        const size_t prompt_len = prompt_ids.size();
         NanoSampler sampler(sp.seed);
         const int n_vocab = eng.hp.n_vocab;
         bool in_think = false;
         int think_toks = 0;
+        int next_loop_check = 48;
 
         drafter.sync(prompt_ids.data(), prompt_ids.size());
+
+        // Detect degenerate exact repetition loops (e.g. same 1..64-token span repeating 12+ consecutive times)
+        auto is_degenerate_loop = [&]() -> bool {
+            const size_t gn = dr.full_seq.size() - prompt_len;
+            if (gn < 48) return false;
+            const int32_t* g = dr.full_seq.data() + prompt_len;
+            for (size_t p = 1; p <= 64; ++p) {
+                const size_t reps = (p == 1) ? 48 : 12;
+                if (gn < p * reps) continue;
+                bool match = true;
+                const int32_t* tail = g + gn - p;
+                for (size_t r = 1; r < reps; ++r) {
+                    if (std::memcmp(tail, g + gn - (r + 1) * p, p * sizeof(int32_t)) != 0) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) {
+                    fprintf(stderr, "strata-nano: broke degenerate repetition loop (period=%zu, gen_toks=%zu)\n", p, gn);
+                    dr.finish_reason = "length";
+                    dr.hit_eos = false;
+                    return true;
+                }
+            }
+            return false;
+        };
 
         auto emit_token = [&](int32_t tok_id, bool feed_eos_immediately) -> bool {
             dr.full_seq.push_back(tok_id);
@@ -564,6 +593,11 @@ int run_http_server(EngineT& eng, const NanoTokenizer& tok,
             int32_t verify_toks[EngineT::MAX_VERIFY];
 
             while (dr.gen_toks < max_tokens && eng.cur_pos < eng.max_ctx - 1) {
+                if (is_aborted && is_aborted()) {
+                    dr.finish_reason = "stop";
+                    dr.hit_eos = false;
+                    break;
+                }
                 if (in_think && sp.thinking_budget_tokens > 0 && think_toks >= sp.thinking_budget_tokens &&
                     pending_tok != NanoTokenizer::TOK_THINK_END) {
                     pending_tok = NanoTokenizer::TOK_THINK_END;
@@ -571,6 +605,10 @@ int run_http_server(EngineT& eng, const NanoTokenizer& tok,
 
                 bool stop = emit_token(pending_tok, /*feed_eos_immediately=*/true);
                 if (stop || dr.gen_toks >= max_tokens || eng.cur_pos >= eng.max_ctx - 1) break;
+                if (dr.gen_toks >= next_loop_check) {
+                    next_loop_check = dr.gen_toks + 16;
+                    if (is_degenerate_loop()) break;
+                }
 
                 // Propose suffix draft tokens if speculative decoding is enabled
                 int max_k = std::min({eng.spec_max, EngineT::MAX_VERIFY - 1,
@@ -792,7 +830,8 @@ int run_http_server(EngineT& eng, const NanoTokenizer& tok,
                 };
                 auto on_stream_boundary = [&]() { utf8_buf.clear(); };
 
-                DecodeResult dr = run_decode(prompt_ids, max_tokens, sp, stop_seqs, on_stream_text, on_stream_boundary);
+                auto is_aborted = [&]() -> bool { return !sink.is_writable(); };
+                DecodeResult dr = run_decode(prompt_ids, max_tokens, sp, stop_seqs, on_stream_text, on_stream_boundary, is_aborted);
 
                 if (dr.hit_eos) {
                     eng.save_snapshot(eng.snap_turn, prompt_str + dr.raw_gen, dr.full_seq);
