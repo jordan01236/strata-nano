@@ -7,7 +7,9 @@
 #include "vendor/httplib.h"
 #include "vendor/json.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstdio>
 #include <functional>
 #include <mutex>
@@ -20,10 +22,27 @@ using json = nlohmann::json;
 
 // Format messages + tools + reasoning_effort into the exact Mistral v15 prompt string,
 // and optionally extract decoded image byte buffers (for image_url / image blocks).
+// Images older than this many assistant messages are replaced by a fixed text note, so a long agent
+// run with read_image doesn't keep the whole history uncacheable (any image in the prompt blocks
+// prefix reuse past it). STRATA_NANO_IMAGE_KEEP=0 keeps every image forever (old behaviour).
+inline int image_keep_steps() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_NANO_IMAGE_KEEP");
+        return e && *e ? std::max(0, std::atoi(e)) : 3;
+    }();
+    return v;
+}
+inline constexpr const char* kImageOmitted = "[image omitted: already viewed earlier]";
+
 inline std::string format_mistral5_chat(const json& body, std::vector<std::vector<uint8_t>>* out_images = nullptr) {
     std::string out = "<s>";
     const auto& messages = body.at("messages");
     size_t start_idx = 0;
+    // asst_after[i] = number of assistant messages after message i
+    std::vector<int> asst_after(messages.size() + 1, 0);
+    for (size_t k = messages.size(); k-- > 0;)
+        asst_after[k] = asst_after[k + 1] + (messages[k].value("role", "") == "assistant" ? 1 : 0);
+    const int keep = image_keep_steps();
 
     if (!messages.empty() && messages[0].value("role", "") == "system") {
         out += "[SYSTEM_PROMPT]";
@@ -88,8 +107,12 @@ inline std::string format_mistral5_chat(const json& body, std::vector<std::vecto
                         std::string bt = blk.value("type", "");
                         if (bt == "text") out += blk.value("text", "");
                         else if (bt == "image" || bt == "image_url") {
-                            out += "[IMG]";
-                            extract_image_url(blk);
+                            if (keep > 0 && asst_after[i] >= keep) {
+                                out += kImageOmitted;
+                            } else {
+                                out += "[IMG]";
+                                extract_image_url(blk);
+                            }
                         }
                     }
                 }
@@ -308,6 +331,14 @@ int run_http_server(EngineT& eng, const NanoTokenizer& tok,
 
     // Helper: text-prefix-aware prefill (reuses snap_turn for multi-turn chats or snap_sys for system+tools!)
     // Also encodes any attached images via Pixtral vision encoder and injects their embeddings at [IMG] slots.
+    // Tokens whose attention KV is currently valid on the GPU. A host SSM snapshot is only usable if its
+    // tokens are a prefix of this (another conversation may have overwritten the KV since it was saved).
+    std::vector<int32_t> kv_seq;
+    auto kv_holds = [&](const std::vector<int32_t>& t) {
+        return !t.empty() && t.size() <= kv_seq.size() &&
+               std::memcmp(t.data(), kv_seq.data(), t.size() * sizeof(int32_t)) == 0;
+    };
+
     auto prefill_with_cache = [&](const std::string& prompt_str,
                                   const std::vector<std::vector<uint8_t>>& raw_images,
                                   bool inject_empty_think,
@@ -330,16 +361,16 @@ int run_http_server(EngineT& eng, const NanoTokenizer& tok,
         }
 
         std::vector<int32_t> suffix;
-        if (!has_images && starts_with(prompt_str, eng.snap_turn.text)) {
+        if (!has_images && starts_with(prompt_str, eng.snap_turn.text) && kv_holds(eng.snap_turn.tokens)) {
             eng.restore_snapshot(eng.snap_turn);
             out_prompt_ids = eng.snap_turn.tokens;
             cached_n = (int)out_prompt_ids.size();
             suffix = tok.encode(prompt_str.substr(eng.snap_turn.text.size()), false, true);
         } else {
             // Check snap_sys AND any mid-prompt checkpoints (mid_snaps) to pick the longest matching prefix!
-            bool matched_sys = starts_with(prompt_str, eng.snap_sys.text);
+            bool matched_sys = starts_with(prompt_str, eng.snap_sys.text) && kv_holds(eng.snap_sys.tokens);
             std::vector<int32_t> full_toks;
-            if (!has_images && !eng.mid_snaps.empty()) {
+            if (!eng.mid_snaps.empty()) {
                 if (matched_sys) {
                     full_toks = eng.snap_sys.tokens;
                     auto tail = tok.encode(prompt_str.substr(eng.snap_sys.text.size()), false, true);
@@ -353,7 +384,8 @@ int run_http_server(EngineT& eng, const NanoTokenizer& tok,
             if (!full_toks.empty()) {
                 size_t min_len = matched_sys ? eng.snap_sys.tokens.size() : 0;
                 for (const auto& ms : eng.mid_snaps) {
-                    if (ms.tokens.size() > min_len && ms.tokens.size() < full_toks.size() &&
+                    if (ms.tokens.size() > min_len && ms.tokens.size() < full_toks.size() && kv_holds(ms.tokens) &&
+                        (!has_images || std::find(ms.tokens.begin(), ms.tokens.end(), NanoTokenizer::TOK_IMG) == ms.tokens.end()) &&
                         std::memcmp(ms.tokens.data(), full_toks.data(), ms.tokens.size() * sizeof(int32_t)) == 0) {
                         min_len = ms.tokens.size();
                         best_mid = &ms;
@@ -457,6 +489,14 @@ int run_http_server(EngineT& eng, const NanoTokenizer& tok,
         } else {
             eng.prefill_logits(suffix, embd_spans.empty() ? nullptr : &embd_spans);
             out_prompt_ids.insert(out_prompt_ids.end(), suffix.begin(), suffix.end());
+        }
+        kv_seq = out_prompt_ids;
+        // Prompt-end checkpoint: the next agent step usually re-sends exactly this prompt plus the
+        // new assistant tool call and tool result, so it only has to prefill those. Never saved
+        // when images are present (image token ids are identical for different pictures).
+        if (embd_spans.empty() && !inject_empty_think &&
+            std::find(out_prompt_ids.begin(), out_prompt_ids.end(), NanoTokenizer::TOK_IMG) == out_prompt_ids.end()) {
+            eng.save_mid_snapshot(out_prompt_ids);
         }
         auto t1 = std::chrono::steady_clock::now();
         pp_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -727,9 +767,10 @@ int run_http_server(EngineT& eng, const NanoTokenizer& tok,
             int pp_eval = (int)prompt_ids.size() - cached_n;
 
             DecodeResult dr = run_decode(prompt_ids, max_tokens, sp, stop_seqs, nullptr, nullptr);
+            if (dr.full_seq.size() >= prompt_ids.size()) kv_seq = dr.full_seq;
 
             // Save SSM snapshot for instant multi-turn prefix reuse!
-            if (dr.hit_eos) {
+            if (dr.hit_eos && raw_images.empty()) {
                 eng.save_snapshot(eng.snap_turn, prompt_str + dr.raw_gen, dr.full_seq);
             }
 
@@ -832,8 +873,9 @@ int run_http_server(EngineT& eng, const NanoTokenizer& tok,
 
                 auto is_aborted = [&]() -> bool { return !sink.is_writable(); };
                 DecodeResult dr = run_decode(prompt_ids, max_tokens, sp, stop_seqs, on_stream_text, on_stream_boundary, is_aborted);
+                if (dr.full_seq.size() >= prompt_ids.size()) kv_seq = dr.full_seq;
 
-                if (dr.hit_eos) {
+                if (dr.hit_eos && raw_images.empty()) {
                     eng.save_snapshot(eng.snap_turn, prompt_str + dr.raw_gen, dr.full_seq);
                 }
 
